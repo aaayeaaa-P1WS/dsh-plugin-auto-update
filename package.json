@@ -1,0 +1,58 @@
+{
+  "name": "dsh-plugin-auto-update",
+  "version": "1.1.0",
+  "type": "module",
+  "description": "Keeps your DSH plugins current: checks the plugin market on every launch, installs updates in the background, and reports what changed. Adds a settings page for the schedule and an update log, plus one-click recovery when a plugin is in use.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "plugin",
+    "auto-update",
+    "updater",
+    "settings"
+  ],
+  "license": "MIT",
+  "author": "aaayeaaa-P1WS",
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib/*.mjs",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aaayeaaa-P1WS/dsh-plugin-auto-update.git"
+  },
+  "homepage": "https://github.com/aaayeaaa-P1WS/dsh-plugin-auto-update#readme",
+  "bugs": {
+    "url": "https://github.com/aaayeaaa-P1WS/dsh-plugin-auto-update/issues"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    },
+    "engines": {
+      "dsh": ">=0.2.2-rc.1"
+    }
+  }
+}

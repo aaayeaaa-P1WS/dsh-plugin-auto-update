@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Plugin auto update",
+    "description": "Checks for plugin updates on every DSH launch and installs them in the background. A popup reports the results and can disable a busy plugin, update it and restart DSH. Schedule and update log live in Settings → Plugin auto update."
+  }
+}
