@@ -14,7 +14,7 @@
 ## 安装
 
 ```bash
-dsh plugin add dsh-plugin-auto-update
+dsh plugin add @aaayeaaa-p1ws/dsh-plugin-auto-update
 ```
 
 从 GitHub 装：
@@ -81,7 +81,7 @@ A settings page adds the schedule (on launch / daily at a time / every N hours),
 
 It talks only to the market's public UPDATE-API v1 — no profile edits, no pnpm, no changes to your configuration.
 
-Install: `dsh plugin add dsh-plugin-auto-update` (or `dsh plugin add github:aaayeaaa-P1WS/dsh-plugin-auto-update`).
+Install: `dsh plugin add @aaayeaaa-p1ws/dsh-plugin-auto-update` (or `dsh plugin add github:aaayeaaa-P1WS/dsh-plugin-auto-update`).
 
 Note: the market holds back freshly published versions for a release-age window (24h by default, 6h in this setup), so a version can show as available a few hours before it is actually installable.
 
