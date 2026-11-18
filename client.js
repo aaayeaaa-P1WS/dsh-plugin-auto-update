@@ -1,12 +1,12 @@
 'use strict';
-// Client half of @local/dsh-auto-update:
+// Client half of @aaayeaaa-p1ws/dsh-plugin-auto-update:
 //   1) shell.overlay 弹窗 —— 每天第一次打开 DSH 时报告这次更新装了什么/哪里失败，
 //      失败原因是「插件正在使用中」时给一键「关闭 → 更新 → 重启 DSH」。
 //   2) settings.section 设置页 —— 检查时机（打开时 / 每天定时 / 每 N 小时）、
 //      自动检查与自动安装开关、更新日志、立即检查。
 // 所有数据都来自 Host 的 /dsh-auto-update/*（见 index.js 的路由表）。
 window.__ModuleLoader__.load({
-  id: '@local/dsh-auto-update',
+  id: '@aaayeaaa-p1ws/dsh-plugin-auto-update',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
