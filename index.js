@@ -34,7 +34,7 @@ import { desktopLaunchInfo, scheduleDesktopRestart } from './lib/restart.mjs';
 export const name = 'dsh-auto-update';
 
 /** 必须是显式依赖：拿 tools 服务要靠注入，apply 里再 ctx.get('tools') 是拿不到的。 */
-export const inject = ['tools', 'webServer'];
+export const inject = ['tools', 'webServer', 'connection'];
 
 const SCHEMA = 'dsh-market/update-api/v1';
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'rolled-back']);
@@ -964,6 +964,25 @@ export function apply(ctx, rawConfig = {}) {
     };
   }
 
+  /**
+   * DSH 对 webServer 挂的路由不做 Host/Origin 准入，所以每个路由入口都要自己过一遍
+   * Connection 的信任检查（Host/Origin + 浏览器登录令牌）。0.2.3 起 `requestRejection`
+   * 被 `admit` 取代，两个都兼容；抛异常时按失败关闭（403）——这几个路由只读状态、
+   * 改配置或触发一轮检查，拒掉一次不影响宿主。
+   */
+  function rejectionOf(connection, request) {
+    try {
+      if (connection && typeof connection.requestRejection === 'function') return connection.requestRejection(request);
+      if (connection && typeof connection.admit === 'function') {
+        const admission = connection.admit(request);
+        return admission && typeof admission === 'object' && 'rejection' in admission ? admission.rejection : undefined;
+      }
+      return 403;
+    } catch {
+      return 403;
+    }
+  }
+
   try {
     ctx.effect(() =>
       ctx.webServer.register({
@@ -972,7 +991,13 @@ export function apply(ctx, rawConfig = {}) {
         async handler(req, res) {
           const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
           const route = url.pathname.replace(/\/+$/, '') || '/dsh-auto-update';
-          try {
+
+          const rejection = rejectionOf(ctx.connection, req);
+          if (rejection !== undefined) {
+            res.statusCode = rejection;
+            res.end();
+            return;
+          }          try {
             if (req.method === 'GET' && (route === '/dsh-auto-update' || route === '/dsh-auto-update/status')) {
               return sendJson(res, 200, await statusPayload());
             }
