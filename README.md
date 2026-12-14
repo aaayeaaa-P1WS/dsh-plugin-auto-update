@@ -27,9 +27,12 @@ dsh plugin add github:aaayeaaa-P1WS/dsh-plugin-auto-update
 
 ## 它怎么工作
 
-只走插件市场公开的 UPDATE-API v1：`updates/summary?force=1` 拿可更新列表 → `POST /updates` 发起安装 → 轮询操作状态。不读 profile 文件、不调 pnpm、不碰你的配置，安装全部交给市场自己做。
+更新走 DSH 宿主自己的插件管理器，不自己碰 profile、不自己跑 pnpm：
 
-市场同一时刻只允许一个操作，所以这里是串行安装，市场自己也排在最后。遇到「市场正忙」就推迟几分钟再来，不算失败。
+- **DSH 0.3.0 及以上（`pluginManager` 通道）**：调宿主服务 `listBundles()` 找出「按注册表包名安装、可更新」的插件（官方的、Git 源的不动），对每个候选 `listVersions(name)` 取最新可装版本（跳过预发布、已废弃、与当前 DSH 不兼容的），再用 `updateBundle(name, version)` 交给宿主安装。全程同进程、不需要网络接口、不依赖浏览器的登录状态。宿主自己的插件管理器负责移除旧版、装新版、失败回滚。
+- **更老的 DSH（回退）**：走插件市场公开的 UPDATE-API v1：`updates/summary?force=1` 拿可更新列表 → `POST /updates` 发起安装 → 轮询操作状态。0.3.0 之后这些 HTTP 路由需要浏览器登录态，所以 0.3.0 上只把它当兜底。
+
+安装是串行的，市场自己排最后（本插件自己的更新也排最后）。遇到「市场正忙」就推迟几分钟再来，不算失败。
 
 ### 关于冷静期
 
@@ -59,7 +62,8 @@ dsh plugin add github:aaayeaaa-P1WS/dsh-plugin-auto-update
 ## 兼容性
 
 - 宿主机逻辑跨平台；「停用 → 重启」依赖桌面端，Web 端只会提示无法重启。
-- 需要 DSH `>= 0.2.2-rc.1`。
+- 需要 DSH `>= 0.2.2-rc.1`；0.3.0 起走宿主 `pluginManager` 原生通道（`listBundles` / `listVersions` / `updateBundle`）。
+- `/dsh-auto-update/*` 路由声明了 `auth: 'required'`（DSH 0.3.0 的 WebServer 准入：Host/Origin + 浏览器登录态），只允许本机 owner Peer；无凭据的请求会被宿主拒绝（401/403）。
 
 ## 开发
 
@@ -79,7 +83,7 @@ On every DSH launch it checks the plugin market for updates to your installed pl
 
 A settings page adds the schedule (on launch / daily at a time / every N hours), switches for auto-install and the popup, a recent update log, and a manual "check now".
 
-It talks only to the market's public UPDATE-API v1 — no profile edits, no pnpm, no changes to your configuration.
+On DSH 0.3.0+ it uses the host's own plugin manager (`pluginManager.listBundles` / `listVersions` / `updateBundle`) — same process, no browser session needed. On older hosts it falls back to the market's public UPDATE-API v1. It never edits your profile or runs pnpm itself.
 
 Install: `dsh plugin add @aaayeaaa-p1ws/dsh-plugin-auto-update` (or `dsh plugin add github:aaayeaaa-P1WS/dsh-plugin-auto-update`).
 
