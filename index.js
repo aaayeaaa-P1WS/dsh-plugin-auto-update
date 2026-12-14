@@ -4,6 +4,11 @@
  * 每次打开 DSH（宿主启动）后，等市场把自己那条路由挂好，就通过插件市场自己的
  * 公开接口 UPDATE-API V1 检查已安装插件有没有新版本，有就一个接一个直接装。
  *
+ * 0.3.0 起优先走宿主自带的 pluginManager 服务（同进程调用：listBundles → listVersions →
+ * updateBundle）。原因：0.2.3 之后 WebServer 路由默认要求浏览器登录态（owner Peer），
+ * 市场的 HTTP 接口对没有登录 Cookie 的宿主内部请求一律 401；server 侧再也不能自己 curl 了。
+ * pluginManager 不可用（老宿主）时才回退到 UPDATE-API V1 的 HTTP 流程。
+ *
  * 为什么走 HTTP 接口而不是 import 市场的内部模块：
  *   市场把 /dsh-market/api/v1/* 声明成「稳定契约」（lib/update-api-v1.js + UPDATE-API-V1.md），
  *   内部函数则随时会变。宿主 → loopback 调自己的 webServer 是市场本来就支持的用法。
@@ -231,6 +236,26 @@ export function apply(ctx, rawConfig = {}) {
   const handles = new Set();
   // 每次装载（= 一个宿主进程）一个新的 id，用来判断「上次写的待重启提示是不是重启前的」。
   const instanceId = randomUUID();
+  // 可选注入的 pluginManager（0.3.0+）。老宿主没有这个服务时保持 null，继续走市场 HTTP 接口。
+  let pmService = null;
+  try {
+    ctx.inject(['pluginManager'], (scope) => {
+      try {
+        const svc = (scope && scope.pluginManager) || (scope && typeof scope.get === 'function' ? scope.get('pluginManager') : null);
+        if (svc && typeof svc.listBundles === 'function') {
+          pmService = svc;
+          void logLine('info', 'pm-service', 'pluginManager 注入成功（原生更新通道可用）');
+        } else {
+          void logLine('warn', 'pm-service', 'pluginManager 注入回调里拿不到服务：' + String(svc));
+        }
+      } catch (error) {
+        void logLine('warn', 'pm-service', 'pluginManager 注入回调抛错：' + errText(error));
+      }
+    });
+  } catch (error) {
+    // 老 cordis 没有可选注入：退回市场 HTTP
+    void logLine('warn', 'pm-service', 'ctx.inject 不可用：' + errText(error));
+  }
 
   // ------------------------------------------------------------ 落盘
 
@@ -454,10 +479,117 @@ export function apply(ctx, rawConfig = {}) {
     };
   }
 
-  /** 市场同一时刻只允许一个操作，所以严格串行；市场自己排最后，免得它一升级就把接口换掉。 */
-  async function applyAll(base, packages, result) {
+  // ------------------------------------------------------------ 原生通道（0.3.0+：宿主 pluginManager）
+
+  /**
+   * 从 listVersions 的结果里挑要装的版本：
+   * 只认声明了 dsh.bundle 的正式版；不兼容当前 DSH 的、已废弃的跳过；
+   * 已装版本本身不是预发布时也不装预发布版（与市场 v1 的口径一致）。
+   */
+  function pickNativeTarget(listed, installedVersion) {
+    if (!listed || listed.status !== 'listed') return null;
+    const versions = Array.isArray(listed.versions) ? listed.versions : [];
+    const installedPre = typeof installedVersion === 'string' && installedVersion.includes('-');
+    for (const version of versions) {
+      if (!version || typeof version.version !== 'string') continue;
+      if (version.bundle !== true) continue;
+      if (version.deprecated) continue;
+      if (version.incompatible) continue;
+      if (version.prerelease && !installedPre) continue;
+      return version;
+    }
+    return null;
+  }
+
+  /**
+   * 用 pluginManager 扫描可更新的 bundle：
+   * listBundles() 里 update === 'registry' 的（第三方、按注册表包名安装、带 semver 版本）才可能更新；
+   * 官方随附、Git 源（update === 'git'）不在这里更新。每个候选再 listVersions(name) 拿最新可装版本。
+   */
+  async function collectNativeUpdates(pm) {
+    const bundles = await pm.listBundles({});
+    const list = Array.isArray(bundles) ? bundles : [];
+    const packages = [];
+    let checked = 0;
+    let marketVersion = null;
+    for (const bundle of list) {
+      if (!bundle || typeof bundle.name !== 'string') continue;
+      if (/dshmarket|dsh-market/i.test(bundle.name) && bundle.version) marketVersion = bundle.version;
+      if (bundle.update !== 'registry') continue;
+      checked += 1;
+      try {
+        const listed = await pm.listVersions(bundle.name);
+        const target = pickNativeTarget(listed, bundle.version);
+        if (!target) continue;
+        packages.push({
+          name: bundle.name,
+          installedVersion: (listed && listed.installed) || bundle.version || null,
+          latestVersion: target.version,
+          source: 'pluginManager',
+          registry: listed && listed.registry !== undefined ? listed.registry : null,
+        });
+      } catch (error) {
+        await logLine('warn', 'native-list-failed', `${bundle.name}: ${errText(error)}`);
+      }
+    }
+    return { checked, packages, marketVersion };
+  }
+
+  /** 用 pluginManager.updateBundle 替换一个 bundle；返回结构与 updateOne（HTTP 通道）一致。 */
+  async function updateOneNative(pm, pkg, deadline) {
+    const name = str(pkg && pkg.name, '');
+    const from = str(pkg && pkg.installedVersion, null);
+    const to = str(pkg && pkg.latestVersion, null);
+    const base_ = { name, from, to, source: 'pluginManager', registry: pkg && pkg.registry !== undefined ? pkg.registry : null };
+    if (!name || !to) return { ...base_, state: 'failed', code: 'BAD_PACKAGE', message: '缺少包名或目标版本', retryable: false };
+    const requestId = `dsh-auto-update-${randomUUID()}`;
+    try {
+      const options = { requestId };
+      if (base_.registry !== null && base_.registry !== undefined) options.registry = base_.registry;
+      const outcome = await pm.updateBundle(name, to, options);
+      const change = outcome && outcome.result && typeof outcome.result === 'object' ? outcome.result : {};
+      const application = str(change.application, 'failed');
+      const error = change.error && typeof change.error === 'object' ? change.error : null;
+      const restore = outcome && outcome.restore && typeof outcome.restore === 'object' ? outcome.restore : null;
+      if (application === 'applied' || application === 'restart-required' || application === 'overridden') {
+        return {
+          ...base_,
+          state: 'succeeded',
+          step: str(outcome && outcome.step, null),
+          installed: str(change.version, to),
+          refreshRequired: application === 'applied',
+          restartRequired: application === 'restart-required',
+        };
+      }
+      const detail = error ? str(error.diagnostic, '') || str(error.code, '') : '';
+      const reason = detail || `更新停在 ${str(outcome && outcome.step, '?')} 步（${application}）`;
+      const held = /minimumReleaseAge|release.?age|NO_MATURE|too new|等待期/i.test(reason);
+      const message = held ? `新版本还在等待期（pnpm minimumReleaseAge）：${clip(reason, 500)}` : clip(reason, 600);
+      return {
+        ...base_,
+        state: 'failed',
+        code: error ? str(error.code, application) : application,
+        message,
+        retryable: false,
+        held,
+        inUse: /bundle-in-use|正在使用中|the plugin is in use/i.test(String((error && error.code) || '') + ' ' + reason),
+        restored: restore ? restore.application !== 'failed' : null,
+      };
+    } catch (error) {
+      return { ...base_, state: 'failed', code: 'EXCEPTION', message: clip(errText(error), 600), retryable: true };
+    }
+  }
+
+  /**
+   * 执行更新。市场同一时刻只允许一个操作（HTTP 通道），所以严格串行；
+   * 市场自己排最后，免得它一升级就把接口换掉；本插件自己也排最后（自更新放到最后一步）。
+   * channel = { kind: 'pluginManager', pm } 或 { kind: 'market-api', base }。
+   */
+  async function applyAll(channel, packages, result) {
     const ordered = [...packages].sort((a, b) => weight(a) - weight(b));
     const deadline = Date.now() + cfg.runBudgetMs;
+    const viaManager = channel && channel.kind === 'pluginManager' ? channel.pm : null;
+    const base = channel && channel.kind === 'market-api' ? channel.base : null;
     for (const pkg of ordered) {
       if (disposed) break;
       if (Date.now() > deadline) {
@@ -466,7 +598,7 @@ export function apply(ctx, rawConfig = {}) {
       }
       const name = str(pkg && pkg.name, '');
       try {
-        const outcome = await updateOne(base, pkg, deadline);
+        const outcome = viaManager ? await updateOneNative(viaManager, pkg, deadline) : await updateOne(base, pkg, deadline);
         if (outcome.state === 'succeeded') {
           result.applied.push(outcome);
           await logLine('info', 'updated', `${outcome.name}: ${outcome.from || '?'} → ${outcome.installed || outcome.to || '?'}`);
@@ -525,7 +657,10 @@ export function apply(ctx, rawConfig = {}) {
 
   function weight(pkg) {
     const name = str(pkg && pkg.name, '').toLowerCase();
-    return name === 'dshmarket' || name === '@deepseek-ai/dsh-market' ? 9 : 0;
+    if (name === 'dshmarket' || name === '@deepseek-ai/dsh-market') return 9;
+    // 自己的更新放在最后一步：前面的装完再换自己（pluginManager 在宿主里，不依赖市场存活）。
+    if (name === '@aaayeaaa-p1ws/dsh-plugin-auto-update' || name === '@local/dsh-auto-update') return 10;
+    return 0;
   }
 
   // ------------------------------------------------------------ 每日判定 + 执行
@@ -589,6 +724,7 @@ export function apply(ctx, rawConfig = {}) {
       reason,
       base: null,
       marketVersion: null,
+      source: null,
       checked: 0,
       updatable: 0,
       applied: [],
@@ -607,18 +743,41 @@ export function apply(ctx, rawConfig = {}) {
 
     let fatal = null;
     try {
-      const market = await resolveMarket();
-      result.base = market.base;
-      result.marketVersion = str(market.capabilities && market.capabilities.marketVersion, null);
+      let channel;
+      let packages = [];
+      const viaManager = pmService && typeof pmService.listVersions === 'function' && typeof pmService.updateBundle === 'function';
+      if (viaManager) {
+        // 0.3.0+：走宿主自己的 pluginManager（同进程、不联网、不受浏览器登录态限制）。
+        result.source = 'pluginManager';
+        try {
+          const server = ctx.webServer;
+          result.base = server && typeof server.getOrigin === 'function' ? server.getOrigin() : null;
+        } catch {
+          /* 只是展示用 */
+        }
+        const found = await collectNativeUpdates(pmService);
+        result.checked = found.checked;
+        result.marketVersion = found.marketVersion;
+        packages = found.packages;
+        channel = { kind: 'pluginManager', pm: pmService };
+      } else {
+        // 老宿主：市场公开的 UPDATE-API V1（HTTP）。0.3.0 之后这条路会 401，仅作兼容保留。
+        result.source = 'market-api';
+        const market = await resolveMarket();
+        result.base = market.base;
+        result.marketVersion = str(market.capabilities && market.capabilities.marketVersion, null);
 
-      const summary = await requestJson(market.base, '/dsh-market/api/v1/updates/summary?force=1', {
-        timeoutMs: Math.max(cfg.requestTimeoutMs, 60000), // 全量检查要问 npm / GitHub，慢一点
-      });
-      if (summary.status !== 200 || !summary.json || typeof summary.json !== 'object') {
-        throw new Error(`检查更新失败：HTTP ${summary.status} ${messageOf(summary)}`.trim());
+        const summary = await requestJson(market.base, '/dsh-market/api/v1/updates/summary?force=1', {
+          timeoutMs: Math.max(cfg.requestTimeoutMs, 60000), // 全量检查要问 npm / GitHub，慢一点
+        });
+        if (summary.status !== 200 || !summary.json || typeof summary.json !== 'object') {
+          const hint = summary.status === 401 ? '（该路由要求浏览器登录态，当前宿主也没有可用的 pluginManager，无法自动更新）' : '';
+          throw new Error(`检查更新失败：HTTP ${summary.status} ${messageOf(summary)}`.trim() + hint);
+        }
+        result.checked = Number(summary.json.checked) || 0;
+        packages = Array.isArray(summary.json.packages) ? summary.json.packages : [];
+        channel = { kind: 'market-api', base: market.base };
       }
-      result.checked = Number(summary.json.checked) || 0;
-      const packages = Array.isArray(summary.json.packages) ? summary.json.packages : [];
       result.updatable = packages.length;
 
       if (packages.length === 0) {
@@ -627,8 +786,8 @@ export function apply(ctx, rawConfig = {}) {
         result.note = `发现 ${packages.length} 个可更新，但「只检查不安装」开着，只记录`;
         result.skipped.push(...packages.map((pkg) => ({ name: str(pkg && pkg.name, '?'), reason: 'autoApply=false' })));
       } else {
-        result.note = `发现 ${packages.length} 个可更新，开始安装`;
-        await applyAll(market.base, packages, result);
+        result.note = `发现 ${packages.length} 个可更新，开始安装（${viaManager ? 'pluginManager' : '市场 HTTP'}）`;
+        await applyAll(channel, packages, result);
       }
     } catch (error) {
       fatal = errText(error);
@@ -807,12 +966,21 @@ export function apply(ctx, rawConfig = {}) {
   const fixJob = { running: false, startedAt: null, steps: [], done: false, error: null };
 
   function pluginManagerService() {
+    if (pmService && typeof pmService.setBundleEnabled === 'function') return pmService;
     try {
-      if (ctx && typeof ctx.get === 'function') return ctx.get('pluginManager') || null;
-      return ctx.pluginManager || null;
+      if (ctx && ctx.pluginManager && typeof ctx.pluginManager.setBundleEnabled === 'function') return ctx.pluginManager;
     } catch {
-      return null;
+      /* 没 inject 时访问可能抛，走下面的 ctx.get */
     }
+    try {
+      if (ctx && typeof ctx.get === 'function') {
+        const got = ctx.get('pluginManager');
+        if (got && typeof got.setBundleEnabled === 'function') return got;
+      }
+    } catch {
+      /* ignore */
+    }
+    return null;
   }
 
   async function fixAndRestart() {
@@ -965,16 +1133,21 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * DSH 对 webServer 挂的路由不做 Host/Origin 准入，所以每个路由入口都要自己过一遍
-   * Connection 的信任检查（Host/Origin + 浏览器登录令牌）。0.2.3 起 `requestRejection`
-   * 被 `admit` 取代，两个都兼容；抛异常时按失败关闭（403）——这几个路由只读状态、
-   * 改配置或触发一轮检查，拒掉一次不影响宿主。
+   * 路由准入：
+   *  - 0.3.0+：WebServer 已按路由策略（auth: 'required'）完成 Host/Origin + 登录态准入，
+   *    并把 Peer 作为第三个参数交给 handler；这里只再确认 Peer 是本机 owner（与 dshmarket 一致）。
+   *  - 0.2.x：老宿主不传 Peer、也不替路由做准入，需要自己调 Connection 的 requestRejection/admit。
+   * 任何异常都按失败关闭（403）——这几个路由只读状态、改配置或触发一轮检查，拒掉一次不影响宿主。
    */
-  function rejectionOf(connection, request) {
+  function routeRejected(req, peer) {
+    if (peer !== undefined) {
+      return peer && peer.principal && peer.principal.kind === 'owner' ? undefined : 403;
+    }
+    const connection = ctx.connection;
     try {
-      if (connection && typeof connection.requestRejection === 'function') return connection.requestRejection(request);
+      if (connection && typeof connection.requestRejection === 'function') return connection.requestRejection(req);
       if (connection && typeof connection.admit === 'function') {
-        const admission = connection.admit(request);
+        const admission = connection.admit(req);
         return admission && typeof admission === 'object' && 'rejection' in admission ? admission.rejection : undefined;
       }
       return 403;
@@ -988,16 +1161,18 @@ export function apply(ctx, rawConfig = {}) {
       ctx.webServer.register({
         kind: 'prefix',
         path: '/dsh-auto-update',
-        async handler(req, res) {
+        auth: 'required',
+        async handler(req, res, peer) {
           const url = new URL(String(req.url || '/'), 'http://127.0.0.1');
           const route = url.pathname.replace(/\/+$/, '') || '/dsh-auto-update';
 
-          const rejection = rejectionOf(ctx.connection, req);
+          const rejection = routeRejected(req, peer);
           if (rejection !== undefined) {
             res.statusCode = rejection;
             res.end();
             return;
-          }          try {
+          }
+          try {
             if (req.method === 'GET' && (route === '/dsh-auto-update' || route === '/dsh-auto-update/status')) {
               return sendJson(res, 200, await statusPayload());
             }
@@ -1138,7 +1313,13 @@ export function apply(ctx, rawConfig = {}) {
     if (skipped) lines.push(`本轮跳过：${skipped}`);
     if (result) {
       lines.push(`上次检查：${localTime(result.at)}（触发=${result.reason || '?'}）`);
-      lines.push(`市场：${result.marketVersion || '?'} @ ${result.base || '?'}`);
+      if (result.source === 'pluginManager') {
+        lines.push(`通道：宿主 pluginManager（直接查注册表，不依赖市场界面）｜市场：${result.marketVersion || '?'} @ ${result.base || '?'}`);
+      } else if (result.source === 'market-api') {
+        lines.push(`通道：市场 UPDATE-API V1｜市场：${result.marketVersion || '?'} @ ${result.base || '?'}`);
+      } else {
+        lines.push(`市场：${result.marketVersion || '?'} @ ${result.base || '?'}`);
+      }
       lines.push(`扫了 ${result.checked} 个插件，可更新 ${result.updatable} 个`);
       for (const item of result.applied || []) lines.push(`✅ ${item.name} ${item.from || '?'} → ${item.installed || item.to || '?'}`);
       for (const item of result.failed || []) lines.push(`❌ ${item.name} ${item.code || item.state || ''} ${clip(item.message || '', 200)}`);
