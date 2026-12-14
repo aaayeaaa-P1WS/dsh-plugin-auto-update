@@ -1,6 +1,6 @@
 {
   "name": "@aaayeaaa-p1ws/dsh-plugin-auto-update",
-  "version": "1.1.3",
+  "version": "1.2.0",
   "type": "module",
   "description": "Keeps your DSH plugins current: checks the plugin market on every launch, installs updates in the background, and reports what changed. Adds a settings page for the schedule and an update log, plus one-click recovery when a plugin is in use.",
   "keywords": [
