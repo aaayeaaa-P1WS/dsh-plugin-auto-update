@@ -67,6 +67,7 @@ const DEFAULTS = {
 
 const EMPTY_STATE = {
   version: 1,
+  processId: null,
   lastDay: null,
   lastCheckAt: null,
   lastResult: null,
@@ -80,6 +81,15 @@ const EMPTY_STATE = {
   /** 待展示的一轮结果：{ day, at, result } */
   popupPending: null,
 };
+
+const PROCESS_ID_KEY = Symbol.for('dsh-plugin-auto-update.processId');
+
+function getProcessId() {
+  if (typeof globalThis[PROCESS_ID_KEY] !== 'string' || !globalThis[PROCESS_ID_KEY]) {
+    globalThis[PROCESS_ID_KEY] = `${process.pid}-${randomUUID()}`;
+  }
+  return globalThis[PROCESS_ID_KEY];
+}
 
 // ---------------------------------------------------------------- 小工具
 
@@ -237,8 +247,8 @@ export function apply(ctx, rawConfig = {}) {
   let disposed = false;
   let running = false;
   const handles = new Set();
-  // 每次装载（= 一个宿主进程）一个新的 id，用来判断「上次写的待重启提示是不是重启前的」。
-  const instanceId = randomUUID();
+  // 同一宿主进程内跨模块热重载保持稳定，真实重启后变化，用于判断待重启提示是否已过期。
+  const processId = getProcessId();
   // 可选注入的 pluginManager（0.3.0+）。老宿主没有这个服务时保持 null，继续走市场 HTTP 接口。
   let pmService = null;
   try {
@@ -262,19 +272,82 @@ export function apply(ctx, rawConfig = {}) {
 
   // ------------------------------------------------------------ 落盘
 
+  function normalizePendingRefresh(value) {
+    if (!Array.isArray(value)) return [];
+    const seen = new Set();
+    for (const item of value) {
+      if (typeof item === 'string' && item.trim() !== '') seen.add(item.trim());
+    }
+    return [...seen];
+  }
+
+  function mergePendingRefresh(existing, appliedOutcomes) {
+    const next = new Set(normalizePendingRefresh(existing));
+    for (const outcome of Array.isArray(appliedOutcomes) ? appliedOutcomes : []) {
+      if (!outcome || outcome.state !== 'succeeded' || !outcome.name) continue;
+      if (outcome.restartRequired === true || outcome.application === 'restart-required') {
+        next.add(outcome.name);
+      } else if (outcome.application === 'applied' && outcome.refreshRequired !== true) {
+        next.delete(outcome.name);
+      }
+    }
+    return [...next];
+  }
+
+  function pruneLegacyPendingRefresh(pending, lastResult) {
+    const list = normalizePendingRefresh(pending);
+    if (list.length === 0 || !lastResult || typeof lastResult !== 'object' || !Array.isArray(lastResult.applied)) {
+      return list;
+    }
+    const resultSource = str(lastResult.source, null);
+    const cleared = new Set();
+    const kept = new Set();
+    for (const item of lastResult.applied) {
+      if (!item || typeof item !== 'object') continue;
+      const pkgName = str(item.name, '');
+      if (!pkgName || item.state !== 'succeeded') continue;
+      if (item.restartRequired === true || item.application === 'restart-required') {
+        kept.add(pkgName);
+        cleared.delete(pkgName);
+        continue;
+      }
+      const itemSource = str(item.source, null) || resultSource;
+      if (itemSource !== 'pluginManager') continue;
+      const legacyHotApplied =
+        item.application === 'applied'
+          ? item.restartRequired !== true && item.refreshRequired !== true
+          : item.application === undefined && item.refreshRequired === true && item.restartRequired === false;
+      if (legacyHotApplied && !kept.has(pkgName)) {
+        cleared.add(pkgName);
+      }
+    }
+    return list.filter((pkgName) => !cleared.has(pkgName));
+  }
+
   async function readState() {
     try {
       const text = await readFile(statePath, 'utf8');
       const parsed = JSON.parse(text);
-      if (!parsed || typeof parsed !== 'object') return { ...EMPTY_STATE };
+      if (!parsed || typeof parsed !== 'object') {
+        return { ...EMPTY_STATE, processId, attempts: { ...EMPTY_STATE.attempts }, pendingRefresh: [], history: [] };
+      }
+      const storedProcessId =
+        typeof parsed.processId === 'string' && parsed.processId.trim() !== '' ? parsed.processId.trim() : null;
+      const restarted = storedProcessId !== null && storedProcessId !== processId;
+      const pendingRefresh = restarted
+        ? []
+        : storedProcessId === null
+          ? pruneLegacyPendingRefresh(parsed.pendingRefresh, parsed.lastResult)
+          : normalizePendingRefresh(parsed.pendingRefresh);
       return {
         ...EMPTY_STATE,
         ...parsed,
+        processId: restarted ? processId : storedProcessId,
         attempts:
           parsed.attempts && typeof parsed.attempts === 'object'
             ? { day: parsed.attempts.day ?? null, count: Number(parsed.attempts.count) || 0 }
             : { ...EMPTY_STATE.attempts },
-        pendingRefresh: Array.isArray(parsed.pendingRefresh) ? parsed.pendingRefresh : [],
+        pendingRefresh,
         history: Array.isArray(parsed.history) ? parsed.history : [],
         popupAckDay: typeof parsed.popupAckDay === 'string' ? parsed.popupAckDay : null,
         popupPending:
@@ -283,7 +356,7 @@ export function apply(ctx, rawConfig = {}) {
             : null,
       };
     } catch {
-      return { ...EMPTY_STATE, attempts: { ...EMPTY_STATE.attempts }, pendingRefresh: [], history: [] };
+      return { ...EMPTY_STATE, processId, attempts: { ...EMPTY_STATE.attempts }, pendingRefresh: [], history: [] };
     }
   }
 
@@ -291,7 +364,8 @@ export function apply(ctx, rawConfig = {}) {
     try {
       await mkdir(stateDir, { recursive: true });
       const tmp = `${statePath}.tmp`;
-      await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
+      const persisted = { ...state, processId, instanceId: processId };
+      await writeFile(tmp, `${JSON.stringify(persisted, null, 2)}\n`, 'utf8');
       await rename(tmp, statePath);
       return true;
     } catch {
@@ -494,17 +568,33 @@ export function apply(ctx, rawConfig = {}) {
       }
       if (!TERMINAL.has(state)) continue;
       const failure = operation.failure && typeof operation.failure === 'object' ? operation.failure : null;
-      const outcome = operation.outcome && typeof operation.outcome === 'object' ? operation.outcome : {};
+      const rawOutcome = operation.outcome && typeof operation.outcome === 'object' ? operation.outcome : null;
+      const refreshRequired = rawOutcome ? rawOutcome.refreshRequired === true : false;
+      const rawApplication = rawOutcome ? str(rawOutcome.application, null) : null;
+      const restartRequired = rawOutcome
+        ? rawOutcome.restartRequired === true || rawApplication === 'restart-required'
+        : false;
+      const application =
+        state !== 'succeeded'
+          ? null
+          : restartRequired
+            ? 'restart-required'
+            : rawApplication
+              ? rawApplication
+              : rawOutcome && rawOutcome.restartRequired === false && !refreshRequired
+                ? 'applied'
+                : null;
       return {
         ...base_,
         state,
+        application,
         operationId,
         installed: str(operation.installedVersion, to),
         code: failure ? str(failure.code, null) : null,
         message: failure ? clip(failure.message, 600) : null,
         retryable: failure ? failure.retryable === true : false,
-        refreshRequired: outcome.refreshRequired === true,
-        restartRequired: outcome.restartRequired === true,
+        refreshRequired,
+        restartRequired,
       };
     }
     return {
@@ -593,9 +683,10 @@ export function apply(ctx, rawConfig = {}) {
         return {
           ...base_,
           state: 'succeeded',
+          application,
           step: str(outcome && outcome.step, null),
           installed: str(change.version, to),
-          refreshRequired: application === 'applied',
+          refreshRequired: false,
           restartRequired: application === 'restart-required',
         };
       }
@@ -640,8 +731,8 @@ export function apply(ctx, rawConfig = {}) {
         if (outcome.state === 'succeeded') {
           result.applied.push(outcome);
           await logLine('info', 'updated', `${outcome.name}: ${outcome.from || '?'} → ${outcome.installed || outcome.to || '?'}`);
-          if (outcome.restartRequired || outcome.refreshRequired) {
-            if (!result.pendingRefresh.includes(outcome.name)) result.pendingRefresh.push(outcome.name);
+          if (outcome.restartRequired === true && !result.pendingRefresh.includes(outcome.name)) {
+            result.pendingRefresh.push(outcome.name);
           }
           continue;
         }
@@ -840,18 +931,12 @@ export function apply(ctx, rawConfig = {}) {
     const deferredOnly = result.deferred.length > 0 && result.failed.length === 0;
     const allDone = fatal === null && result.failed.length === 0 && result.deferred.length === 0;
     const next = await readState();
-    // 换了进程（真的重启过），上一轮的「需重启生效」提示就过期了。
-    if (next.instanceId !== instanceId) {
-      next.pendingRefresh = [];
-      next.instanceId = instanceId;
-    }
+    next.processId = processId;
+    next.instanceId = processId;
     next.lastCheckAt = result.at;
     next.lastResult = result;
     next.attempts = attempts;
-    if (result.pendingRefresh.length > 0) {
-      const merged = new Set([...(Array.isArray(next.pendingRefresh) ? next.pendingRefresh : []), ...result.pendingRefresh]);
-      next.pendingRefresh = [...merged];
-    }
+    next.pendingRefresh = mergePendingRefresh(next.pendingRefresh, result.applied);
     if (allDone) {
       next.lastDay = today;
       next.skipUntil = null;
@@ -936,15 +1021,71 @@ export function apply(ctx, rawConfig = {}) {
 
   // ------------------------------------------------------------ 定时器
 
-  function scheduleTimeout(fn, delay) {
-    const timer = setTimeout(() => {
-      handles.delete(timer);
+  function getHmrExecuting() {
+    let hmr = null;
+    try {
+      if (ctx && typeof ctx.get === 'function') hmr = ctx.get('hmr');
+    } catch {
+      /* ignore */
+    }
+    if (!hmr) {
       try {
-        fn();
+        if (ctx && ctx.hmr) hmr = ctx.hmr;
       } catch {
-        /* 定时器里绝不抛 */
+        /* ignore */
       }
-    }, delay);
+    }
+    try {
+      if (hmr && hmr.executing && typeof hmr.executing.exit === 'function') {
+        return hmr.executing;
+      }
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
+  function outsideHmr(fn) {
+    const executing = getHmrExecuting();
+    if (!executing) return fn();
+    let called = false;
+    try {
+      return executing.exit(() => {
+        called = true;
+        return fn();
+      });
+    } catch (error) {
+      if (called) throw error;
+      return fn();
+    }
+  }
+
+  function scheduleTimeout(fn, delay) {
+    const timer = outsideHmr(() =>
+      setTimeout(() => {
+        handles.delete(timer);
+        try {
+          fn();
+        } catch {
+          /* 定时器里绝不抛 */
+        }
+      }, delay),
+    );
+    if (typeof timer.unref === 'function') timer.unref();
+    handles.add(timer);
+    return timer;
+  }
+
+  function scheduleInterval(fn, delay) {
+    const timer = outsideHmr(() =>
+      setInterval(() => {
+        try {
+          fn();
+        } catch {
+          /* 定时器里绝不抛 */
+        }
+      }, delay),
+    );
     if (typeof timer.unref === 'function') timer.unref();
     handles.add(timer);
     return timer;
@@ -982,9 +1123,7 @@ export function apply(ctx, rawConfig = {}) {
   // 之后每 30 秒看一眼「到点了吗 / 是不是还没成功」。只是一次读数，没到点立刻返回，
   // 定时的「每天 09:30」「每 6 小时」才准点（2026-11-14 加设置页时改的）。
   const tickIntervalMs = Math.max(30000, Math.min(300000, Math.round(cfg.tickMinutes * 60000)));
-  const interval = setInterval(() => void tick('tick'), tickIntervalMs);
-  if (typeof interval.unref === 'function') interval.unref();
-  handles.add(interval);
+  scheduleInterval(() => void tick('tick'), tickIntervalMs);
 
   void currentConfig().then((conf) => {
     const modeText =
@@ -1237,10 +1376,11 @@ export function apply(ctx, rawConfig = {}) {
             }
             if (req.method === 'POST' && route === '/dsh-auto-update/run') {
               const outcome = await tick('manual', { force: true });
+              const err = (outcome && (outcome.error || outcome.fatal)) || null;
               return sendJson(res, 200, {
-                ok: !(outcome && outcome.error),
+                ok: Boolean(outcome && outcome.ok !== false && !err),
                 skipped: (outcome && outcome.skipped) || null,
-                error: (outcome && outcome.error) || null,
+                error: err,
                 result: (outcome && outcome.result) || null,
               });
             }

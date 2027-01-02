@@ -451,16 +451,25 @@ window.__ModuleLoader__.load({
       const [data, setData] = useState(null);
       const [form, setForm] = useState(null);
       const [log, setLog] = useState([]);
-      const [busy, setBusy] = useState(false);
-      const [note, setNote] = useState(null);
-      const [error, setError] = useState(null);
+      const [action, setAction] = useState(null);
+      const [saveNote, setSaveNote] = useState(null);
+      const [saveError, setSaveError] = useState(null);
+      const [loadError, setLoadError] = useState(null);
+      const [checkFeedback, setCheckFeedback] = useState({
+        status: 'idle',
+        kind: null,
+        skipped: null,
+        error: null,
+        result: null,
+      });
+      const busy = action !== null;
 
       const loadLog = useCallback(async () => {
         try {
           const payload = await api('/log?limit=40');
           setLog(Array.isArray(payload && payload.entries) ? payload.entries : []);
         } catch (err) {
-          setError(String(err && err.message ? err.message : err));
+          setLoadError(String(err && err.message ? err.message : err));
         }
       }, []);
 
@@ -482,9 +491,9 @@ window.__ModuleLoader__.load({
                   : effective,
             };
           });
-          setError(null);
+          setLoadError(null);
         } catch (err) {
-          setError(String(err && err.message ? err.message : err));
+          setLoadError(String(err && err.message ? err.message : err));
         }
       }, []);
 
@@ -499,47 +508,70 @@ window.__ModuleLoader__.load({
         if (!form) return;
         const cooldownHours = Number(form.cooldownHours);
         if (!Number.isFinite(cooldownHours) || cooldownHours < 0 || cooldownHours > 720) {
-          setNote(null);
-          setError('新版本冷静期需填写 0–720 之间的小时数（0 表示不等待）');
+          setSaveNote(null);
+          setSaveError('新版本冷静期需填写 0–720 之间的小时数（0 表示不等待）');
           return;
         }
-        setBusy(true);
-        setNote(null);
-        setError(null);
+        setAction('saving');
+        setSaveNote(null);
+        setSaveError(null);
         try {
           const payload = await api('/config', {
             method: 'POST',
             body: JSON.stringify({ ...form, cooldownHours }),
           });
           setForm({ ...payload.config });
-          setNote('已保存，冷静期已同步到当前 profile');
+          setSaveNote('已保存，冷静期已同步到当前 profile');
           await load();
         } catch (err) {
-          setError(String(err && err.message ? err.message : err));
+          setSaveError(String(err && err.message ? err.message : err));
         } finally {
-          setBusy(false);
+          setAction(null);
         }
       }, [form, load]);
 
       const runNow = useCallback(async () => {
-        setBusy(true);
-        setNote('正在检查…');
+        setAction('checking');
+        setCheckFeedback({ status: 'running', kind: null, skipped: null, error: null, result: null });
         try {
           const payload = await api('/run', { method: 'POST', body: '{}' });
-          const result = payload && payload.result;
-          setNote(
-            payload && payload.skipped
-              ? `跳过：${payload.skipped}`
-              : result
-                ? `检查 ${result.checked || 0} 个，更新 ${(result.applied || []).length} 个，失败 ${(result.failed || []).length} 个`
-                : '已完成',
-          );
+          if (payload && payload.skipped) {
+            setCheckFeedback({
+              status: 'skipped',
+              kind: null,
+              skipped: String(payload.skipped),
+              error: null,
+              result: payload.result || null,
+            });
+          } else if (!payload || payload.ok === false || payload.error) {
+            setCheckFeedback({
+              status: 'error',
+              kind: 'check',
+              skipped: null,
+              error: String((payload && (payload.error || (payload.result && payload.result.note))) || '检查失败'),
+              result: (payload && payload.result) || null,
+            });
+          } else {
+            setCheckFeedback({
+              status: 'done',
+              kind: null,
+              skipped: null,
+              error: null,
+              result: (payload && payload.result) || null,
+            });
+          }
           await load();
           await loadLog();
         } catch (err) {
-          setError(String(err && err.message ? err.message : err));
+          setCheckFeedback({
+            status: 'error',
+            kind: 'request',
+            skipped: null,
+            error: String(err && err.message ? err.message : err),
+            result: null,
+          });
         } finally {
-          setBusy(false);
+          setAction(null);
         }
       }, [load, loadLog]);
 
@@ -678,18 +710,97 @@ window.__ModuleLoader__.load({
           h(Row, {
             first: true,
             label: '保存设置',
-            hint: note || '改动会写进 config.json，重载后仍然保留。',
+            hint: saveError
+              ? h('span', { style: S.bad }, String(saveError))
+              : saveNote || '改动会写进 config.json，重载后仍然保留。',
             control: h(
-              'div',
-              { style: { display: 'flex', gap: 8 } },
-              h('button', { style: S.btn, disabled: busy, onClick: () => void runNow() }, '立即检查'),
-              h('button', { style: S.primary, disabled: busy, onClick: () => void save() }, '保存'),
+              'button',
+              { style: S.primary, disabled: busy, onClick: () => void save() },
+              action === 'saving' ? '保存中…' : '保存',
             ),
           }),
-          error
+          h(Row, {
+            label: '立即检查',
+            hint: '按已保存配置立即检查一轮更新，不会自动保存未保存的编辑。',
+            control: h(
+              'button',
+              { style: S.btn, disabled: busy, onClick: () => void runNow() },
+              action === 'checking' ? '检查中…' : '立即检查',
+            ),
+          }),
+          checkFeedback.status !== 'idle'
+            ? (() => {
+                const res = checkFeedback.result;
+                const applied = res && Array.isArray(res.applied) ? res.applied : [];
+                const failed = res && Array.isArray(res.failed) ? res.failed : [];
+                const deferred = res && Array.isArray(res.deferred) ? res.deferred : [];
+                const pendingRefresh = res && Array.isArray(res.pendingRefresh) ? res.pendingRefresh : [];
+                const countsText = res
+                  ? `检查 ${res.checked || 0} 个 · 更新 ${applied.length} 个 · 失败 ${failed.length} 个` +
+                    (deferred.length > 0 ? ` · 延后 ${deferred.length} 个` : '')
+                  : null;
+                return h(
+                  'div',
+                  {
+                    style: {
+                      padding: '10px 0 13px',
+                      borderTop: '1px solid var(--dsw-alias-border-l1, rgba(255,255,255,0.08))',
+                      fontSize: 12.5,
+                      lineHeight: 1.6,
+                    },
+                  },
+                  checkFeedback.status === 'running'
+                    ? h('div', { style: { ...T.hint, marginTop: 0 } }, '正在检查更新…')
+                    : null,
+                  checkFeedback.status === 'skipped'
+                    ? h('div', { style: S.warn }, `跳过：${checkFeedback.skipped}`)
+                    : null,
+                  checkFeedback.status === 'error'
+                    ? h(
+                        'div',
+                        { style: S.bad },
+                        `${checkFeedback.kind === 'request' ? '请求失败' : '检查失败'}：${checkFeedback.error}`,
+                      )
+                    : null,
+                  checkFeedback.status === 'done'
+                    ? res
+                      ? h('div', { style: failed.length > 0 ? S.bad : S.ok }, countsText)
+                      : h('div', { style: S.ok }, '检查已完成')
+                    : null,
+                  checkFeedback.status === 'error' && countsText
+                    ? h('div', { style: { ...T.hint, marginTop: 2 } }, countsText)
+                    : null,
+                  res && res.note && (checkFeedback.status !== 'error' || res.note !== checkFeedback.error)
+                    ? h('div', { style: { ...T.hint, marginTop: 2 } }, String(res.note))
+                    : null,
+                  failed.length > 0
+                    ? h(
+                        'ul',
+                        { style: { ...S.list, margin: '6px 0 0' } },
+                        failed.map((item, index) =>
+                          h(
+                            'li',
+                            { key: `${item.name || 'unknown'}-${index}`, style: S.item },
+                            h('span', null, item.name || '未知插件'),
+                            h('span', { style: item.inUse ? S.warn : S.bad }, `  ${describeFailure(item)}`),
+                          ),
+                        ),
+                      )
+                    : null,
+                  pendingRefresh.length > 0
+                    ? h(
+                        'div',
+                        { style: { ...S.warn, marginTop: 4 } },
+                        `需重启 DSH 生效：${pendingRefresh.join('、')}`,
+                      )
+                    : null,
+                );
+              })()
+            : null,
+          loadError
             ? h(Row, {
-                label: '出错了',
-                hint: String(error),
+                label: '刷新状态失败',
+                hint: h('span', { style: S.bad }, String(loadError)),
                 control: null,
               })
             : null,
