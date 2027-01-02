@@ -34,7 +34,7 @@ import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CONFIG_DEFAULTS, normalizeConfig, readConfigFile, tickDue, writeConfigFile } from './lib/store.mjs';
-import { readProfileCooldown, resolveProfileDir, writeProfileCooldown } from './lib/profile.mjs';
+import { readProfileCooldown, resolveProfile, writeProfileCooldown } from './lib/profile.mjs';
 import { desktopLaunchInfo, scheduleDesktopRestart } from './lib/restart.mjs';
 
 export const name = 'dsh-auto-update';
@@ -232,7 +232,44 @@ export function apply(ctx, rawConfig = {}) {
   /** GUI 里改得到的设置：config.json 覆盖 cordis.patch.yml 里的同名项。 */
   const configPath = join(stateDir, 'config.json');
   /** 当前 profile 的 pnpm-workspace.yaml 是 pnpm 冷静期的真正执行处。 */
-  const profileDir = resolveProfileDir(process.env, home);
+  const profileEnv = {
+    DSH_HOME: process.env.DSH_HOME,
+    DSH_PROFILE_DIR: process.env.DSH_PROFILE_DIR,
+    DSH_PROFILE: process.env.DSH_PROFILE,
+  };
+  let injectedProfileDir = '';
+
+  function readHostProfileDir(scope) {
+    if (!scope) return '';
+    let pc = null;
+    try {
+      if (typeof scope.get === 'function') pc = scope.get('profileContext');
+    } catch {
+      pc = null;
+    }
+    if (!pc) {
+      try {
+        pc = scope.profileContext;
+      } catch {
+        pc = null;
+      }
+    }
+    return pc && typeof pc.dir === 'string' ? pc.dir.trim() : '';
+  }
+
+  function currentProfile() {
+    const hostDir = injectedProfileDir || readHostProfileDir(ctx);
+    return resolveProfile(profileEnv, home, hostDir);
+  }
+
+  try {
+    ctx.inject(['profileContext'], (scope) => {
+      const dir = readHostProfileDir(scope);
+      if (dir) injectedProfileDir = dir;
+    });
+  } catch {
+    /* 老宿主没有 profileContext 时安全退回 env / 工作区扫描 */
+  }
 
   let disposed = false;
   let running = false;
@@ -331,7 +368,11 @@ export function apply(ctx, rawConfig = {}) {
     let cooldownChange = null;
     if (typeof saved.cooldownHours === 'number') {
       try {
-        cooldownChange = await writeProfileCooldown(profileDir, Math.round(saved.cooldownHours * 60));
+        const profile = currentProfile();
+        if (profile.ambiguous || !profile.dir) {
+          throw new Error(profile.warning || '无法确定当前 profile 目录（未改动任何设置）');
+        }
+        cooldownChange = await writeProfileCooldown(profile.dir, Math.round(saved.cooldownHours * 60));
       } catch (error) {
         // 配置与 profile 必须一起成功：profile 写入失败时回滚 config.json，避免界面显示一套、实际执行另一套。
         await writeConfigFile(configPath, base);
@@ -350,8 +391,16 @@ export function apply(ctx, rawConfig = {}) {
   /** 保证 profile 里的冷静期与设置一致；配置为 null 时完全不动 profile。 */
   async function applyCooldownSetting(conf) {
     if (!conf || typeof conf.cooldownHours !== 'number') return null;
+    const profile = currentProfile();
+    if (profile.ambiguous || !profile.dir) {
+      const message = profile.warning || '无法确定当前 profile 目录';
+      await logLine('warn', 'cooldown-apply-failed', `无法把冷静期写入 profile：${message}`, {
+        candidates: profile.candidates,
+      });
+      return { error: message };
+    }
     try {
-      const result = await writeProfileCooldown(profileDir, Math.round(conf.cooldownHours * 60));
+      const result = await writeProfileCooldown(profile.dir, Math.round(conf.cooldownHours * 60));
       if (result.changed) {
         await logLine(
           'info',
@@ -993,11 +1042,13 @@ export function apply(ctx, rawConfig = {}) {
         : conf.mode === 'interval'
           ? `每 ${conf.intervalHours} 小时检查`
           : '每次打开 DSH 检查';
+    const profile = currentProfile();
     void logLine('info', 'armed', `已武装：${modeText}（启动后 ${cfg.delaySeconds}s 跑第一轮，距上次不足 ${cfg.bootMinIntervalMinutes} 分钟则跳过；每 ${Math.round(tickIntervalMs / 1000)} 秒复查一次是否到点）`, {
       mode: conf.mode,
       autoApply: conf.autoApply,
       popupEnabled: conf.popupEnabled,
-      profileDir,
+      profileDir: profile.dir,
+      profileSource: profile.source,
     });
   });
 
@@ -1151,18 +1202,30 @@ export function apply(ctx, rawConfig = {}) {
     const state = await readState();
     const conf = await currentConfig();
     let cooldown = null;
-    try {
-      const info = await readProfileCooldown(profileDir);
+    const profile = currentProfile();
+    if (profile.ambiguous || !profile.dir) {
       cooldown = {
-        minutes: info.effectiveMinutes,
-        hours: Math.round((info.effectiveMinutes / 60) * 100) / 100,
-        configured: info.configured,
-        exists: info.exists,
-        path: info.path,
-        warning: info.warning || null,
+        minutes: null,
+        hours: null,
+        configured: false,
+        exists: false,
+        path: null,
+        warning: profile.warning || '无法确定当前 profile 目录',
       };
-    } catch (error) {
-      cooldown = { minutes: null, hours: null, configured: false, exists: false, path: null, warning: errText(error) };
+    } else {
+      try {
+        const info = await readProfileCooldown(profile.dir);
+        cooldown = {
+          minutes: info.effectiveMinutes,
+          hours: typeof info.effectiveMinutes === 'number' ? Math.round((info.effectiveMinutes / 60) * 100) / 100 : null,
+          configured: info.configured,
+          exists: info.exists,
+          path: info.path,
+          warning: info.warning || null,
+        };
+      } catch (error) {
+        cooldown = { minutes: null, hours: null, configured: false, exists: false, path: null, warning: errText(error) };
+      }
     }
     const today = localDay();
     const pending =
@@ -1341,10 +1404,14 @@ export function apply(ctx, rawConfig = {}) {
             const conf = await currentConfig();
             let cooldownHours = typeof conf.cooldownHours === 'number' ? conf.cooldownHours : null;
             if (cooldownHours === null) {
-              try {
-                cooldownHours = (await readProfileCooldown(profileDir)).effectiveMinutes / 60;
-              } catch {
-                cooldownHours = null;
+              const profile = currentProfile();
+              if (!profile.ambiguous && profile.dir) {
+                try {
+                  const info = await readProfileCooldown(profile.dir);
+                  cooldownHours = typeof info.effectiveMinutes === 'number' ? info.effectiveMinutes / 60 : null;
+                } catch {
+                  cooldownHours = null;
+                }
               }
             }
             const summary = buildSummary(seen, state, skipped, running, cooldownHours);

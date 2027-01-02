@@ -12,24 +12,77 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const { useState, useEffect, useRef, useCallback } = React;
 
-    const API = '/dsh-auto-update';
+    const API = 'dsh-auto-update';
+    const isRecord = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+    function apiUrl(path) {
+      const suffix = String(path || '').replace(/^\/+/, '');
+      const relative = suffix ? `${API}/${suffix}` : API;
+      const loc = typeof window !== 'undefined' && window && window.location ? window.location : null;
+      const locHref = loc && typeof loc.href === 'string' ? loc.href : '';
+      let locOrigin = loc && typeof loc.origin === 'string' && loc.origin !== 'null' ? loc.origin : '';
+      if (!locOrigin && locHref) {
+        try {
+          const parsedLoc = new URL(locHref);
+          if (parsedLoc.origin && parsedLoc.origin !== 'null') locOrigin = parsedLoc.origin;
+        } catch {
+          /* ignore */
+        }
+      }
+      const docBase = typeof document !== 'undefined' && document && typeof document.baseURI === 'string' ? document.baseURI : '';
+
+      const tryResolve = (base) => {
+        if (!base) return null;
+        try {
+          const baseUrl = new URL(base);
+          if (locOrigin && baseUrl.origin !== locOrigin) return null;
+          const resolved = new URL(relative, baseUrl);
+          if (locOrigin && resolved.origin !== locOrigin) return null;
+          if (resolved.origin !== baseUrl.origin) return null;
+          return resolved.href;
+        } catch {
+          return null;
+        }
+      };
+
+      const resolved = tryResolve(docBase) || tryResolve(locHref) || (locOrigin ? tryResolve(`${locOrigin}/`) : null);
+      if (resolved) return resolved;
+      if (locOrigin) throw new Error('无法解析同源 API 地址');
+      return `/${relative}`;
+    }
 
     async function api(path, init) {
-      const res = await fetch(API + path, {
+      const res = await fetch(apiUrl(path), {
         credentials: 'same-origin',
         cache: 'no-store',
         headers: init && init.body ? { 'content-type': 'application/json' } : undefined,
         ...init,
       });
+      const contentType =
+        res && res.headers && typeof res.headers.get === 'function'
+          ? String(res.headers.get('content-type') || '').trim()
+          : '';
+      const isJsonContentType = !contentType || /\bjson\b/i.test(contentType);
+      if (res.ok && !isJsonContentType) {
+        throw new Error(`接口返回了非 JSON 响应（${contentType}）`);
+      }
       let body = null;
+      let parseError = null;
       try {
         body = await res.json();
-      } catch {
+      } catch (err) {
+        parseError = err;
         body = null;
       }
       if (!res.ok) {
-        const message = (body && body.error) || `HTTP ${res.status}`;
+        const message = (isRecord(body) && typeof body.error === 'string' && body.error) || `HTTP ${res.status}`;
         throw new Error(message);
+      }
+      if (parseError || !isRecord(body)) {
+        throw new Error('接口返回了无效 JSON 响应');
+      }
+      if (body.ok === false) {
+        throw new Error(typeof body.error === 'string' && body.error ? body.error : '请求失败');
       }
       return body;
     }
@@ -467,24 +520,21 @@ window.__ModuleLoader__.load({
       const load = useCallback(async () => {
         try {
           const payload = await api('/status');
+          if (!isRecord(payload.config)) {
+            throw new Error('接口响应缺少有效的 config 数据');
+          }
           setData(payload);
           setForm((prev) => {
             if (prev) return prev;
-            const effective =
-              payload && payload.cooldown && typeof payload.cooldown.hours === 'number'
-                ? payload.cooldown.hours
-                : 6;
+            const loadedCfg = payload.config;
             return {
-              ...payload.config,
-              cooldownHours:
-                payload.config && typeof payload.config.cooldownHours === 'number'
-                  ? payload.config.cooldownHours
-                  : effective,
+              ...loadedCfg,
+              cooldownHours: typeof loadedCfg.cooldownHours === 'number' ? loadedCfg.cooldownHours : null,
             };
           });
           setError(null);
         } catch (err) {
-          setError(String(err && err.message ? err.message : err));
+          setError(`加载设置失败：${err && err.message ? err.message : err}`);
         }
       }, []);
 
@@ -493,15 +543,24 @@ window.__ModuleLoader__.load({
         void loadLog();
       }, [load, loadLog]);
 
-      const patch = (next) => setForm((prev) => ({ ...(prev || {}), ...next }));
+      const patch = (next) => setForm((prev) => (prev ? { ...prev, ...next } : prev));
 
       const save = useCallback(async () => {
-        if (!form) return;
-        const cooldownHours = Number(form.cooldownHours);
-        if (!Number.isFinite(cooldownHours) || cooldownHours < 0 || cooldownHours > 720) {
+        if (!form) {
           setNote(null);
-          setError('新版本冷静期需填写 0–720 之间的小时数（0 表示不等待）');
+          setError((prev) => prev || '当前设置尚未加载完成，请先重新加载后再保存');
           return;
+        }
+        const rawCooldown = form.cooldownHours;
+        let cooldownHours = null;
+        if (rawCooldown !== null && rawCooldown !== undefined && String(rawCooldown).trim() !== '') {
+          const parsed = Number(rawCooldown);
+          if (!Number.isFinite(parsed) || parsed < 0 || parsed > 720) {
+            setNote(null);
+            setError('新版本冷静期需填写 0–720 之间的小时数（0 表示不等待，留空表示跟随当前 profile）');
+            return;
+          }
+          cooldownHours = parsed;
         }
         setBusy(true);
         setNote(null);
@@ -511,10 +570,22 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: JSON.stringify({ ...form, cooldownHours }),
           });
-          setForm({ ...payload.config });
-          setNote('已保存，冷静期已同步到当前 profile');
+          if (!isRecord(payload.config)) {
+            throw new Error('保存响应缺少有效的 config 数据，无法确认是否已保存');
+          }
+          const saved = payload.config;
+          setForm({
+            ...saved,
+            cooldownHours: typeof saved.cooldownHours === 'number' ? saved.cooldownHours : null,
+          });
+          setNote(
+            typeof saved.cooldownHours === 'number'
+              ? '已保存，冷静期已同步到当前 profile'
+              : '已保存（冷静期留空，未修改 profile）',
+          );
           await load();
         } catch (err) {
+          setNote(null);
           setError(String(err && err.message ? err.message : err));
         } finally {
           setBusy(false);
@@ -625,10 +696,12 @@ window.__ModuleLoader__.load({
             first: true,
             label: '新版本冷静期',
             hint:
-              '新版本发布后至少等待多少小时再自动安装；0 表示不等待。保存时同步到当前 profile 的 pnpm-workspace.yaml（minimumReleaseAge），下一次检查生效。' +
+              '新版本发布后至少等待多少小时再自动安装；0 表示不等待；留空表示跟随当前 profile（保存时不改写 pnpm-workspace.yaml）。' +
               (data && data.cooldown && typeof data.cooldown.hours === 'number'
                 ? ` 当前 profile 值：${data.cooldown.hours} 小时。`
-                : ''),
+                : data && data.cooldown && data.cooldown.warning
+                  ? ` ${data.cooldown.warning}`
+                  : ''),
             control: [
               h('input', {
                 key: 'cooldown',
@@ -637,11 +710,12 @@ window.__ModuleLoader__.load({
                 max: 720,
                 step: 0.5,
                 style: T.input,
+                placeholder:
+                  data && data.cooldown && typeof data.cooldown.hours === 'number'
+                    ? String(data.cooldown.hours)
+                    : '跟随 profile',
                 value: cfg.cooldownHours ?? '',
-                onChange: (event) => {
-                  const value = event.target.value;
-                  patch({ cooldownHours: value === '' ? '' : Number(value) });
-                },
+                onChange: (event) => patch({ cooldownHours: event.target.value }),
               }),
               h('span', { key: 'unit', style: T.unit }, '小时'),
             ],
@@ -678,7 +752,11 @@ window.__ModuleLoader__.load({
           h(Row, {
             first: true,
             label: '保存设置',
-            hint: note || '改动会写进 config.json，重载后仍然保留。',
+            hint: !form
+              ? error
+                ? '当前设置加载失败，无法保存；请先重新加载。'
+                : '正在加载当前设置…'
+              : note || '改动会写进 config.json，重载后仍然保留。',
             control: h(
               'div',
               { style: { display: 'flex', gap: 8 } },
@@ -690,7 +768,9 @@ window.__ModuleLoader__.load({
             ? h(Row, {
                 label: '出错了',
                 hint: String(error),
-                control: null,
+                control: !form
+                  ? h('button', { style: S.btn, disabled: busy, onClick: () => { void load(); void loadLog(); } }, '重新加载')
+                  : null,
               })
             : null,
         ),

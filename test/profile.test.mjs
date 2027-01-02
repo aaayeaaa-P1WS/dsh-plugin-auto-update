@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -23,6 +23,15 @@ test('resolveProfileDir prefers DSH_PROFILE_DIR and treats its second argument a
     join('C:\\x\\.dsh', 'profiles', 'web'),
   );
   assert.equal(resolveProfileDir({ DSH_PROFILE: 'desktop' }, 'C:\\Users\\x\\.dsh'), join('C:\\Users\\x\\.dsh', 'profiles', 'desktop'));
+});
+
+test('T2 resolveProfileDir finds the only web workspace without profile variables', async (t) => {
+  const home = await workspace();
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const web = join(home, 'profiles', 'web');
+  await mkdir(web, { recursive: true });
+  await writeFile(join(web, 'pnpm-workspace.yaml'), 'packages: []\n');
+  assert.equal(resolveProfileDir({ DSH_HOME: home }), web);
 });
 
 test('parseCooldownMinutes reads top-level numeric setting only', () => {
