@@ -34,6 +34,7 @@ import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CONFIG_DEFAULTS, normalizeConfig, readConfigFile, tickDue, writeConfigFile } from './lib/store.mjs';
+import { evaluateScope } from './lib/scope.mjs';
 import { readProfileCooldown, resolveProfileDir, writeProfileCooldown } from './lib/profile.mjs';
 import { desktopLaunchInfo, scheduleDesktopRestart } from './lib/restart.mjs';
 
@@ -312,21 +313,174 @@ export function apply(ctx, rawConfig = {}) {
 
   // ------------------------------------------------------------ 用户设置
 
-  let userConfig = null;
-  let userConfigLoaded = false;
+  const SCOPE_UNSUPPORTED_MESSAGE = '当前宿主不支持按插件范围筛选，已暂停本轮检查。请升级 DSH 或切换为全部插件模式。';
+  const INVALID_BUNDLE_LIST_MESSAGE = '宿主返回的本地插件列表格式异常（非数组）';
+  let configFileObserved = false;
+
+  async function listNativeBundles(pm) {
+    const rawList = await pm.listBundles({});
+    if (!Array.isArray(rawList)) {
+      throw createHttpError(500, INVALID_BUNDLE_LIST_MESSAGE);
+    }
+    return rawList;
+  }
+
+  function nativePluginManager() {
+    if (pmService && typeof pmService.listBundles === 'function') return pmService;
+    try {
+      if (ctx && ctx.pluginManager && typeof ctx.pluginManager.listBundles === 'function') return ctx.pluginManager;
+    } catch {
+      /* 没 inject 时访问可能抛，走下面的 ctx.get */
+    }
+    try {
+      if (ctx && typeof ctx.get === 'function') {
+        const got = ctx.get('pluginManager');
+        if (got && typeof got.listBundles === 'function') return got;
+      }
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
+  function isCandidateBundle(bundle) {
+    return Boolean(bundle && typeof bundle.name === 'string' && bundle.installed !== false && bundle.update === 'registry');
+  }
+
+  function bundleTitle(bundle) {
+    const meta = bundle && bundle.meta && typeof bundle.meta === 'object' ? bundle.meta : null;
+    for (const candidate of [
+      bundle && bundle.title,
+      bundle && bundle.displayName,
+      meta && meta.title,
+      meta && meta.displayName,
+      meta && meta.label,
+    ]) {
+      if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim();
+    }
+    return bundle.name;
+  }
+
+  function isScopeConfigError(error) {
+    return Boolean(error instanceof Error && !('syscall' in error) && /updateScope|更新范围/.test(error.message));
+  }
+
+  function cloneConfig(conf) {
+    const scope = conf && conf.updateScope && typeof conf.updateScope === 'object' ? conf.updateScope : CONFIG_DEFAULTS.updateScope;
+    return {
+      ...conf,
+      updateScope: {
+        mode: scope.mode,
+        includeEnabled: scope.includeEnabled,
+        excludeEnabled: scope.excludeEnabled,
+        include: Array.isArray(scope.include) ? [...scope.include] : [],
+        exclude: Array.isArray(scope.exclude) ? [...scope.exclude] : [],
+      },
+    };
+  }
+
+  async function restoreRawConfigFile(rawText) {
+    await mkdir(stateDir, { recursive: true });
+    const tmp = `${configPath}.tmp`;
+    await writeFile(tmp, rawText, 'utf8');
+    await rename(tmp, configPath);
+  }
+
+  function createHttpError(status, message) {
+    const error = new Error(message);
+    error.httpStatus = status;
+    return error;
+  }
+
+  function inspectToggleResult(result) {
+    const obj = result && typeof result === 'object' ? result : null;
+    const application = obj && typeof obj.application === 'string' ? obj.application : 'unknown';
+    const changed = obj && typeof obj.changed === 'boolean' ? obj.changed : null;
+    let error = null;
+    if (obj && obj.error) {
+      if (typeof obj.error === 'string') {
+        error = obj.error;
+      } else if (typeof obj.error === 'object') {
+        error = str(obj.error.diagnostic, '') || str(obj.error.message, '') || str(obj.error.code, '') || null;
+      }
+    }
+    const ok = application === 'applied' || application === 'restart-required' || application === 'overridden';
+    const stateChanged = ok ? changed !== false : changed === true;
+    return { ok, application, changed, stateChanged, error };
+  }
+
+  async function readRawConfigObject() {
+    let rawText;
+    try {
+      rawText = await readFile(configPath, 'utf8');
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        return { missing: true, rawText: null, parsed: null };
+      }
+      const code = error && error.code ? String(error.code) : 'IO_ERROR';
+      throw createHttpError(500, `配置文件读取失败（${code}），已暂停自动更新`);
+    }
+    configFileObserved = true;
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw createHttpError(500, '配置文件 JSON 语法损坏，已暂停自动更新并拒绝覆盖');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw createHttpError(500, '配置文件根结构无效（必须是 JSON 对象），已暂停自动更新并拒绝覆盖');
+    }
+    return { missing: false, rawText, parsed };
+  }
 
   async function currentConfig() {
-    if (!userConfigLoaded) {
-      userConfigLoaded = true;
-      userConfig = (await readConfigFile(configPath)) || normalizeConfig({}, CONFIG_DEFAULTS);
+    const { missing } = await readRawConfigObject();
+    if (missing) {
+      if (configFileObserved) {
+        throw createHttpError(500, '配置文件已丢失或被移走，已暂停自动更新并拒绝覆盖');
+      }
+      return normalizeConfig({}, CONFIG_DEFAULTS);
     }
-    return userConfig;
+    const loaded = await readConfigFile(configPath);
+    if (!loaded) {
+      throw createHttpError(500, '配置文件读取或解析失败，已暂停自动更新');
+    }
+    return loaded;
   }
 
   async function saveConfig(patch) {
-    const base = await currentConfig();
-    const merged = normalizeConfig({ ...base, ...(patch && typeof patch === 'object' ? patch : {}) }, CONFIG_DEFAULTS);
-    const saved = await writeConfigFile(configPath, merged);
+    const updatePatch = patch && typeof patch === 'object' ? patch : {};
+    let base = null;
+    let loadError = null;
+    try {
+      base = await currentConfig();
+    } catch (error) {
+      loadError = error;
+    }
+
+    let rawBackup = null;
+    let candidate;
+    if (!loadError) {
+      // 磁盘配置有效：直接合并校验，任何用户冲突/字段错误必须直接抛出（绝不进入恢复分支）。
+      candidate = normalizeConfig(updatePatch, base);
+    } else {
+      if (!isScopeConfigError(loadError) || !Object.hasOwn(updatePatch, 'updateScope')) {
+        throw loadError;
+      }
+      // 仅在磁盘 JSON 合法但 updateScope 损坏时，保留其余有效字段并用新范围做完整校验恢复。
+      const { missing, rawText, parsed } = await readRawConfigObject();
+      if (missing) {
+        throw createHttpError(500, '原配置文件已不存在，拒绝按损坏范围恢复路径保存');
+      }
+      rawBackup = rawText;
+      const { updateScope: _brokenScope, ...diskOther } = parsed;
+      const recoveredBase = normalizeConfig(diskOther, CONFIG_DEFAULTS);
+      const { updateScope: replacementScope, ...patchOther } = updatePatch;
+      const mergedOther = normalizeConfig(patchOther, recoveredBase);
+      // 保留原始 replacementScope，交由 writeConfigFile 执行完整的持久化校验。
+      candidate = { ...mergedOther, updateScope: replacementScope };
+    }
+    const saved = await writeConfigFile(configPath, candidate);
     if (!saved) throw new Error(`写入设置文件失败：${configPath}`);
     let cooldownChange = null;
     if (typeof saved.cooldownHours === 'number') {
@@ -334,11 +488,15 @@ export function apply(ctx, rawConfig = {}) {
         cooldownChange = await writeProfileCooldown(profileDir, Math.round(saved.cooldownHours * 60));
       } catch (error) {
         // 配置与 profile 必须一起成功：profile 写入失败时回滚 config.json，避免界面显示一套、实际执行另一套。
-        await writeConfigFile(configPath, base);
+        if (rawBackup !== null) {
+          await restoreRawConfigFile(rawBackup);
+        } else if (base) {
+          await writeConfigFile(configPath, base);
+        }
         throw new Error(`冷静期未保存：${errText(error)}`);
       }
     }
-    userConfig = saved;
+    configFileObserved = true;
     await logLine(
       'info',
       'config-saved',
@@ -542,18 +700,34 @@ export function apply(ctx, rawConfig = {}) {
   /**
    * 用 pluginManager 扫描可更新的 bundle：
    * listBundles() 里 update === 'registry' 的（第三方、按注册表包名安装、带 semver 版本）才可能更新；
-   * 官方随附、Git 源（update === 'git'）不在这里更新。每个候选再 listVersions(name) 拿最新可装版本。
+   * 官方随附、Git 源（update === 'git'）不在这里更新。先按更新范围筛选，再对范围内候选调用 listVersions(name)。
    */
-  async function collectNativeUpdates(pm) {
-    const bundles = await pm.listBundles({});
-    const list = Array.isArray(bundles) ? bundles : [];
+  async function collectNativeUpdates(pm, updateScope, options = {}) {
+    const list = await listNativeBundles(pm);
     const packages = [];
     let checked = 0;
     let marketVersion = null;
+    const candidates = [];
     for (const bundle of list) {
       if (!bundle || typeof bundle.name !== 'string') continue;
       if (/dshmarket|dsh-market/i.test(bundle.name) && bundle.version) marketVersion = bundle.version;
-      if (bundle.update !== 'registry') continue;
+      if (isCandidateBundle(bundle)) candidates.push(bundle);
+    }
+
+    const scopeSnapshot = options && options.scopeSnapshot ? options.scopeSnapshot : null;
+    const decisions = scopeSnapshot ? scopeSnapshot.decisions : evaluateScope(candidates, updateScope);
+    const eligibleNames = scopeSnapshot
+      ? scopeSnapshot.eligibleNames
+      : new Set(decisions.filter((item) => item.included === true).map((item) => item.name));
+
+    for (const decision of decisions) {
+      if (decision && decision.reason === 'unknown-state') {
+        await logLine('warn', 'scope-unknown-state', `跳过插件 ${decision.name}：无法确定启用状态（unknown-state）`);
+      }
+    }
+
+    const eligibleBundles = candidates.filter((bundle) => eligibleNames.has(bundle.name));
+    for (const bundle of eligibleBundles) {
       checked += 1;
       try {
         const listed = await pm.listVersions(bundle.name);
@@ -570,7 +744,16 @@ export function apply(ctx, rawConfig = {}) {
         await logLine('warn', 'native-list-failed', `${bundle.name}: ${errText(error)}`);
       }
     }
-    return { checked, packages, marketVersion };
+    return {
+      checked,
+      packages,
+      marketVersion,
+      scope: {
+        mode: updateScope.mode,
+        eligible: eligibleBundles.length,
+        excluded: candidates.length - eligibleBundles.length,
+      },
+    };
   }
 
   /** 用 pluginManager.updateBundle 替换一个 bundle；返回结构与 updateOne（HTTP 通道）一致。 */
@@ -707,13 +890,30 @@ export function apply(ctx, rawConfig = {}) {
     const state = await readState();
     const now = Date.now();
     const today = localDay();
-    const conf = await currentConfig();
+    const conf = options.configSnapshot ? cloneConfig(options.configSnapshot) : await currentConfig();
 
     const forced = options.force === true;
     if (!forced && conf.enabled === false) {
       return { ok: true, skipped: '自动更新已在设置里关掉', state };
     }
-    await applyCooldownSetting(conf);
+
+    const pm = nativePluginManager();
+    const viaManager = Boolean(pm && typeof pm.listVersions === 'function' && typeof pm.updateBundle === 'function');
+    if (!viaManager && conf.updateScope.mode !== 'all') {
+      await logLine('warn', 'scope-unsupported', SCOPE_UNSUPPORTED_MESSAGE, { mode: conf.updateScope.mode });
+      return { ok: false, skipped: SCOPE_UNSUPPORTED_MESSAGE, state };
+    }
+
+    // 修复期间执行策略使用快照，但持久化冷静期同步取最新有效配置，避免旧快照覆盖并发保存的新冷静期。
+    let cooldownConf = conf;
+    if (options.configSnapshot) {
+      try {
+        cooldownConf = await currentConfig();
+      } catch {
+        cooldownConf = null;
+      }
+    }
+    await applyCooldownSetting(cooldownConf);
 
     // 退避只挡进程内的 tick；开机这一轮靠下面的 bootMinIntervalMinutes 节流，不再被上一次的退避压住
     // （否则「上次失败 → 30 分钟不再查」会把用户开机时想要的那次检查也吃掉）。
@@ -766,6 +966,7 @@ export function apply(ctx, rawConfig = {}) {
       source: null,
       checked: 0,
       updatable: 0,
+      scope: null,
       applied: [],
       failed: [],
       deferred: [],
@@ -784,7 +985,6 @@ export function apply(ctx, rawConfig = {}) {
     try {
       let channel;
       let packages = [];
-      const viaManager = pmService && typeof pmService.listVersions === 'function' && typeof pmService.updateBundle === 'function';
       if (viaManager) {
         // 0.3.0+：走宿主自己的 pluginManager（同进程、不联网、不受浏览器登录态限制）。
         result.source = 'pluginManager';
@@ -794,13 +994,14 @@ export function apply(ctx, rawConfig = {}) {
         } catch {
           /* 只是展示用 */
         }
-        const found = await collectNativeUpdates(pmService);
+        const found = await collectNativeUpdates(pm, conf.updateScope, { scopeSnapshot: options.scopeSnapshot });
         result.checked = found.checked;
         result.marketVersion = found.marketVersion;
+        result.scope = found.scope;
         packages = found.packages;
-        channel = { kind: 'pluginManager', pm: pmService };
+        channel = { kind: 'pluginManager', pm };
       } else {
-        // 老宿主：市场公开的 UPDATE-API V1（HTTP）。0.3.0 之后这条路会 401，仅作兼容保留。
+        // 老宿主：市场公开的 UPDATE-API V1（HTTP）。仅 mode=all 允许走此兼容路径。
         result.source = 'market-api';
         const market = await resolveMarket();
         result.base = market.base;
@@ -814,13 +1015,18 @@ export function apply(ctx, rawConfig = {}) {
           throw new Error(`检查更新失败：HTTP ${summary.status} ${messageOf(summary)}`.trim() + hint);
         }
         result.checked = Number(summary.json.checked) || 0;
+        result.scope = { mode: 'all', eligible: result.checked, excluded: 0 };
         packages = Array.isArray(summary.json.packages) ? summary.json.packages : [];
         channel = { kind: 'market-api', base: market.base };
       }
       result.updatable = packages.length;
 
       if (packages.length === 0) {
-        result.note = `已是最新（检查了 ${result.checked} 个插件）`;
+        if (result.scope && result.scope.eligible === 0 && (result.scope.excluded > 0 || result.scope.mode !== 'all')) {
+          result.note = `当前更新范围（${result.scope.mode}）内没有需要检查的插件（已跳过 ${result.scope.excluded} 个）`;
+        } else {
+          result.note = `已是最新（检查了 ${result.checked} 个插件）`;
+        }
       } else if (!conf.autoApply) {
         result.note = `发现 ${packages.length} 个可更新，但「只检查不安装」开着，只记录`;
         result.skipped.push(...packages.map((pkg) => ({ name: str(pkg && pkg.name, '?'), reason: 'autoApply=false' })));
@@ -986,20 +1192,25 @@ export function apply(ctx, rawConfig = {}) {
   if (typeof interval.unref === 'function') interval.unref();
   handles.add(interval);
 
-  void currentConfig().then((conf) => {
-    const modeText =
-      conf.mode === 'daily'
-        ? `每天 ${conf.dailyAt} 检查`
-        : conf.mode === 'interval'
-          ? `每 ${conf.intervalHours} 小时检查`
-          : '每次打开 DSH 检查';
-    void logLine('info', 'armed', `已武装：${modeText}（启动后 ${cfg.delaySeconds}s 跑第一轮，距上次不足 ${cfg.bootMinIntervalMinutes} 分钟则跳过；每 ${Math.round(tickIntervalMs / 1000)} 秒复查一次是否到点）`, {
-      mode: conf.mode,
-      autoApply: conf.autoApply,
-      popupEnabled: conf.popupEnabled,
-      profileDir,
-    });
-  });
+  void currentConfig().then(
+    (conf) => {
+      const modeText =
+        conf.mode === 'daily'
+          ? `每天 ${conf.dailyAt} 检查`
+          : conf.mode === 'interval'
+            ? `每 ${conf.intervalHours} 小时检查`
+            : '每次打开 DSH 检查';
+      void logLine('info', 'armed', `已武装：${modeText}（启动后 ${cfg.delaySeconds}s 跑第一轮，距上次不足 ${cfg.bootMinIntervalMinutes} 分钟则跳过；每 ${Math.round(tickIntervalMs / 1000)} 秒复查一次是否到点）`, {
+        mode: conf.mode,
+        autoApply: conf.autoApply,
+        popupEnabled: conf.popupEnabled,
+        profileDir,
+      });
+    },
+    (error) => {
+      void logLine('error', 'config-invalid', `配置加载失败，已暂停自动更新：${errText(error)}`);
+    },
+  );
 
   // ------------------------------------------------------------ 一键修复（关插件 → 更新 → 重启）
 
@@ -1024,65 +1235,174 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   async function fixAndRestart() {
+    if (disposed) return { ok: false, error: '插件已卸载' };
     if (fixJob.running) return { ok: false, error: '已经有一轮修复在跑了' };
+    if (running) return { ok: false, error: '上一轮检查还没跑完，请稍后再试' };
+    running = true;
     fixJob.running = true;
     fixJob.done = false;
     fixJob.error = null;
     fixJob.steps = [];
     fixJob.startedAt = new Date().toISOString();
     try {
+      const confSnapshot = cloneConfig(await currentConfig());
       const state = await readState();
       const last = state.lastResult || {};
-      const blockers = [
+      const previousInUse = [
         ...new Set(
           (Array.isArray(last.failed) ? last.failed : [])
             .filter((item) => item && item.inUse === true && item.name)
             .map((item) => item.name),
         ),
       ];
-      await logLine('info', 'fix-start', `开始修复：${blockers.length ? blockers.join('、') : '（没有正在使用的插件）'}`);
-      const pm = pluginManagerService();
-      for (const name of blockers) {
-        if (!pm || typeof pm.setBundleEnabled !== 'function') {
-          fixJob.steps.push({ name, step: 'disable', ok: false, error: '拿不到 pluginManager，无法关闭插件' });
-          continue;
-        }
-        try {
-          const result = await pm.setBundleEnabled(name, false);
-          fixJob.steps.push({ name, step: 'disable', ok: true, application: result && result.application });
-        } catch (error) {
-          fixJob.steps.push({ name, step: 'disable', ok: false, error: errText(error) });
+      const pm = nativePluginManager();
+      const pmControl = pluginManagerService();
+      const viaManager = Boolean(pm && typeof pm.listVersions === 'function' && typeof pm.updateBundle === 'function');
+      if (!viaManager && confSnapshot.updateScope.mode !== 'all') {
+        await logLine('warn', 'scope-unsupported', SCOPE_UNSUPPORTED_MESSAGE, { mode: confSnapshot.updateScope.mode });
+        fixJob.error = SCOPE_UNSUPPORTED_MESSAGE;
+        fixJob.steps.push({ step: 'scope', ok: false, error: SCOPE_UNSUPPORTED_MESSAGE });
+        fixJob.done = true;
+        return { ok: false, error: SCOPE_UNSUPPORTED_MESSAGE, steps: fixJob.steps };
+      }
+
+      let scopeSnapshot = null;
+      let disableTargets = [];
+      if (pm) {
+        const list = await listNativeBundles(pm);
+        const candidates = list.filter(isCandidateBundle);
+        const decisions = evaluateScope(candidates, confSnapshot.updateScope);
+        const eligibleNames = new Set(decisions.filter((item) => item.included === true).map((item) => item.name));
+        const candidateByName = new Map(candidates.map((bundle) => [bundle.name, bundle]));
+        scopeSnapshot = { decisions, eligibleNames };
+        if (confSnapshot.autoApply !== false) {
+          disableTargets = previousInUse.filter((name) => {
+            const bundle = candidateByName.get(name);
+            return Boolean(bundle && eligibleNames.has(name) && bundle.enabled === true);
+          });
         }
       }
-      // 给卸载留一点时间，再让市场重试这几个。
-      await sleep(1500);
-      const round = await tick('fix', { force: true });
-      const applied = ((round && round.result && round.result.applied) || []).map((item) => `${item.name} → ${item.installed || item.to || '?'}`);
-      const failed = ((round && round.result && round.result.failed) || []).map((item) => `${item.name}（${item.message || item.code || '失败'}）`);
-      fixJob.steps.push({ step: 'update', ok: applied.length > 0 && failed.length === 0, applied, failed });
-      // 关掉的插件要装回来（是否真的能重载另说，重启后一定是开的）。
-      for (const name of blockers) {
-        if (!pm || typeof pm.setBundleEnabled !== 'function') break;
-        try {
-          await pm.setBundleEnabled(name, true);
-        } catch {
-          /* 重启后由 profile 里的选择决定，这里失败不影响 */
+
+      await logLine(
+        'info',
+        'fix-start',
+        `开始修复：${disableTargets.length ? disableTargets.join('、') : '（没有需要临时停用的插件）'}`,
+      );
+
+      const disabledForRestore = [];
+      const disabledSucceeded = [];
+      let restoreFailedCount = 0;
+      let round = null;
+      let applied = [];
+      let failed = [];
+      try {
+        for (const name of disableTargets) {
+          if (!pmControl || typeof pmControl.setBundleEnabled !== 'function') {
+            fixJob.steps.push({ name, step: 'disable', ok: false, error: '拿不到 pluginManager，无法关闭插件' });
+            continue;
+          }
+          try {
+            const result = await pmControl.setBundleEnabled(name, false);
+            const outcome = inspectToggleResult(result);
+            if (outcome.stateChanged) disabledForRestore.push(name);
+            if (outcome.ok) {
+              if (outcome.stateChanged) disabledSucceeded.push(name);
+              fixJob.steps.push({
+                name,
+                step: 'disable',
+                ok: true,
+                application: outcome.application,
+                ...(outcome.changed !== null ? { changed: outcome.changed } : {}),
+              });
+            } else {
+              const message = outcome.error || `停用未生效（${outcome.application}）`;
+              fixJob.steps.push({
+                name,
+                step: 'disable',
+                ok: false,
+                application: outcome.application,
+                ...(outcome.changed !== null ? { changed: outcome.changed } : {}),
+                error: message,
+              });
+              await logLine('warn', 'fix-disable-failed', `${name} (${outcome.application}): ${message}`);
+            }
+          } catch (error) {
+            const message = errText(error);
+            fixJob.steps.push({ name, step: 'disable', ok: false, error: message });
+            await logLine('warn', 'fix-disable-failed', `${name}: ${message}`);
+          }
+        }
+        // 给卸载留一点时间，再让更新流程按停用前快照重跑当前范围。
+        if (disabledSucceeded.length > 0) await sleep(1500);
+        round = await runOnce('fix', { force: true, configSnapshot: confSnapshot, scopeSnapshot });
+        applied = ((round && round.result && round.result.applied) || []).map((item) => `${item.name} → ${item.installed || item.to || '?'}`);
+        failed = ((round && round.result && round.result.failed) || []).map((item) => `${item.name}（${item.message || item.code || '失败'}）`);
+        const roundError = (round && (round.fatal || round.error)) || undefined;
+        if (roundError) fixJob.error = roundError;
+        fixJob.steps.push({
+          step: 'update',
+          ok: Boolean(round && round.ok !== false && failed.length === 0),
+          applied,
+          failed,
+          error: roundError,
+        });
+      } finally {
+        // 只恢复本次实际改变为停用状态的插件；单项恢复失败记录错误后继续恢复其余插件。
+        for (const name of disabledForRestore) {
+          if (!pmControl || typeof pmControl.setBundleEnabled !== 'function') break;
+          try {
+            const restored = await pmControl.setBundleEnabled(name, true);
+            const outcome = inspectToggleResult(restored);
+            if (outcome.ok) {
+              fixJob.steps.push({
+                name,
+                step: 'restore',
+                ok: true,
+                application: outcome.application,
+                ...(outcome.changed !== null ? { changed: outcome.changed } : {}),
+              });
+            } else {
+              restoreFailedCount += 1;
+              const message = outcome.error || `恢复未生效（${outcome.application}）`;
+              fixJob.steps.push({
+                name,
+                step: 'restore',
+                ok: false,
+                application: outcome.application,
+                ...(outcome.changed !== null ? { changed: outcome.changed } : {}),
+                error: message,
+              });
+              await logLine('error', 'fix-restore-failed', `${name} (${outcome.application}): ${message}`);
+            }
+          } catch (error) {
+            restoreFailedCount += 1;
+            const message = errText(error);
+            fixJob.steps.push({ name, step: 'restore', ok: false, error: message });
+            await logLine('error', 'fix-restore-failed', `${name}: ${message}`);
+          }
         }
       }
+
       const restart =
-        blockers.length > 0 || applied.length > 0
+        confSnapshot.autoApply !== false && (disabledSucceeded.length > 0 || applied.length > 0)
           ? scheduleDesktopRestart({ delayMs: 1500 })
           : { ok: false, reason: '没有需要重启的变化' };
       fixJob.steps.push({ step: 'restart', ...restart });
       fixJob.done = true;
       await logLine('info', 'fix-done', `修复完成：装上 ${applied.length} 个，失败 ${failed.length} 个，重启 ${restart.ok ? '已安排' : '未安排'}`);
-      return { ok: true, steps: fixJob.steps, restart };
+      return {
+        ok: Boolean(round && round.ok !== false && failed.length === 0 && restoreFailedCount === 0),
+        steps: fixJob.steps,
+        restart,
+      };
     } catch (error) {
       fixJob.error = errText(error);
+      fixJob.done = true;
       await logLine('error', 'fix-failed', fixJob.error);
       return { ok: false, error: fixJob.error };
     } finally {
       fixJob.running = false;
+      running = false;
     }
   }
 
@@ -1104,24 +1424,54 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  const MAX_BODY_BYTES = 64 * 1024;
+
   function readBody(req) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       let size = 0;
+      let settled = false;
       const chunks = [];
+      const fail = (status, message) => {
+        if (settled) return;
+        settled = true;
+        chunks.length = 0;
+        reject(createHttpError(status, message));
+      };
       req.on('data', (chunk) => {
-        size += chunk.length;
-        if (size > 64 * 1024) return;
-        chunks.push(chunk);
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        size += buf.length;
+        if (size > MAX_BODY_BYTES) {
+          fail(413, '请求体超过 64 KiB 上限');
+          return;
+        }
+        chunks.push(buf);
       });
       req.on('end', () => {
+        if (settled) return;
         const text = Buffer.concat(chunks).toString('utf8');
-        try {
-          resolve(text ? JSON.parse(text) : {});
-        } catch {
+        if (!text.trim()) {
+          settled = true;
           resolve({});
+          return;
         }
+        let parsed;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          fail(400, '请求体不是合法的 JSON');
+          return;
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          fail(400, '请求体必须是 JSON 对象');
+          return;
+        }
+        settled = true;
+        resolve(parsed);
       });
-      req.on('error', () => resolve({}));
+      req.on('error', (error) => {
+        fail(400, `读取请求体失败：${errText(error)}`);
+      });
     });
   }
 
@@ -1145,6 +1495,80 @@ export function apply(ctx, rawConfig = {}) {
     } catch {
       return [];
     }
+  }
+
+  async function previewScope(body) {
+    const input = body && typeof body === 'object' ? body : {};
+    let scope;
+    try {
+      if (Object.hasOwn(input, 'updateScope')) {
+        const draft = input.updateScope;
+        if (!draft || typeof draft !== 'object' || Array.isArray(draft)) {
+          return { status: 400, body: { ok: false, error: '更新范围（updateScope）配置无效：必须是对象' } };
+        }
+        let base = CONFIG_DEFAULTS;
+        try {
+          base = await currentConfig();
+        } catch {
+          if (draft.mode === undefined) {
+            return { status: 400, body: { ok: false, error: '更新范围（updateScope）配置无效：缺少 mode 字段' } };
+          }
+        }
+        scope = normalizeConfig({ updateScope: draft }, base).updateScope;
+      } else {
+        scope = (await currentConfig()).updateScope;
+      }
+    } catch (error) {
+      const status = error && Number.isInteger(error.httpStatus) ? error.httpStatus : 400;
+      return { status, body: { ok: false, error: errText(error) } };
+    }
+
+    const pm = nativePluginManager();
+    if (!pm) {
+      return {
+        status: 503,
+        body: { ok: false, error: '当前宿主不支持读取本地插件列表，无法预览更新范围。' },
+      };
+    }
+
+    let rawList;
+    try {
+      rawList = await pm.listBundles({});
+    } catch (error) {
+      return {
+        status: 500,
+        body: { ok: false, error: `读取本地插件列表失败：${errText(error)}` },
+      };
+    }
+    if (!Array.isArray(rawList)) {
+      return {
+        status: 500,
+        body: { ok: false, error: INVALID_BUNDLE_LIST_MESSAGE },
+      };
+    }
+    const list = rawList;
+    const installedNames = new Set(
+      list.filter((bundle) => bundle && typeof bundle.name === 'string' && bundle.installed !== false).map((bundle) => bundle.name),
+    );
+    const candidates = list.filter(isCandidateBundle);
+    const decisions = evaluateScope(candidates, scope);
+    const plugins = candidates.map((bundle, index) => ({
+      name: bundle.name,
+      title: bundleTitle(bundle),
+      version: str(bundle.version, null),
+      enabled: typeof bundle.enabled === 'boolean' ? bundle.enabled : null,
+      installed: true,
+      included: decisions[index].included,
+      reason: decisions[index].reason,
+    }));
+    const total = plugins.length;
+    const included = plugins.filter((item) => item.included).length;
+    const excluded = total - included;
+    const uninstalled = [
+      ...scope.include.filter((name) => !installedNames.has(name)).map((name) => ({ name, list: 'include', installed: false })),
+      ...scope.exclude.filter((name) => !installedNames.has(name)).map((name) => ({ name, list: 'exclude', installed: false })),
+    ];
+    return { status: 200, body: { ok: true, total, included, excluded, plugins, uninstalled } };
   }
 
   async function statusPayload() {
@@ -1238,16 +1662,26 @@ export function apply(ctx, rawConfig = {}) {
             if (req.method === 'POST' && route === '/dsh-auto-update/run') {
               const outcome = await tick('manual', { force: true });
               return sendJson(res, 200, {
-                ok: !(outcome && outcome.error),
+                ok: Boolean(outcome && outcome.ok !== false && !outcome.error),
                 skipped: (outcome && outcome.skipped) || null,
-                error: (outcome && outcome.error) || null,
+                error: (outcome && (outcome.error || outcome.fatal)) || null,
                 result: (outcome && outcome.result) || null,
               });
             }
+            if (req.method === 'POST' && route === '/dsh-auto-update/scope/preview') {
+              const body = await readBody(req);
+              const preview = await previewScope(body);
+              return sendJson(res, preview.status, preview.body);
+            }
             if (req.method === 'POST' && route === '/dsh-auto-update/config') {
               const body = await readBody(req);
-              const saved = await saveConfig(body);
-              return sendJson(res, 200, { ok: true, config: saved });
+              try {
+                const saved = await saveConfig(body);
+                return sendJson(res, 200, { ok: true, config: saved });
+              } catch (error) {
+                if (isScopeConfigError(error)) return sendJson(res, 400, { ok: false, error: errText(error) });
+                throw error;
+              }
             }
             if (req.method === 'POST' && route === '/dsh-auto-update/popup/ack') {
               const state = await readState();
@@ -1259,12 +1693,14 @@ export function apply(ctx, rawConfig = {}) {
             if (req.method === 'POST' && route === '/dsh-auto-update/fix') {
               // 修复要关插件、等市场重装、再拉起重启，可能几分钟；这里只负责开跑，结果让前端轮询 /status。
               if (fixJob.running) return sendJson(res, 409, { ok: false, error: '已经有一轮修复在跑了' });
+              if (running) return sendJson(res, 409, { ok: false, error: '上一轮检查还没跑完，请稍后再试' });
               void fixAndRestart();
               return sendJson(res, 200, { ok: true, started: true });
             }
             return sendJson(res, 404, { ok: false, error: `未知路由 ${req.method} ${route}` });
           } catch (error) {
-            return sendJson(res, 500, { ok: false, error: errText(error) });
+            const status = error && Number.isInteger(error.httpStatus) ? error.httpStatus : 500;
+            return sendJson(res, status, { ok: false, error: errText(error) });
           }
         },
       }),
@@ -1338,18 +1774,26 @@ export function apply(ctx, rawConfig = {}) {
             } catch {
               /* 没有日志文件就留空 */
             }
-            const conf = await currentConfig();
-            let cooldownHours = typeof conf.cooldownHours === 'number' ? conf.cooldownHours : null;
-            if (cooldownHours === null) {
+            let conf;
+            let configError = null;
+            try {
+              conf = await currentConfig();
+            } catch (error) {
+              configError = errText(error);
+            }
+            let cooldownHours = conf && typeof conf.cooldownHours === 'number' ? conf.cooldownHours : null;
+            if (conf && cooldownHours === null) {
               try {
                 cooldownHours = (await readProfileCooldown(profileDir)).effectiveMinutes / 60;
               } catch {
                 cooldownHours = null;
               }
             }
-            const summary = buildSummary(seen, state, skipped, running, cooldownHours);
+            const summary = configError
+              ? `配置错误，已暂停自动更新：${configError}`
+              : buildSummary(seen, state, skipped, running, cooldownHours);
             const payload = {
-              ok: !seen || !Array.isArray(seen.failed) || seen.failed.length === 0,
+              ok: !configError && (!seen || !Array.isArray(seen.failed) || seen.failed.length === 0),
               running,
               summary,
               state: {
@@ -1361,6 +1805,7 @@ export function apply(ctx, rawConfig = {}) {
               },
               log: lines,
             };
+            if (configError) payload.error = configError;
             if (skipped) payload.skipped = String(skipped);
             return payload;
           },
